@@ -1,318 +1,348 @@
-"""The atomic Redis apply, and the periodic PostgreSQL flush.
+"""Applying one event, atomically, and flushing state to PostgreSQL.
 
-`Processor.apply()` runs one event through a single Lua script, so ordering,
-de-duplication, card counting and the status transition all happen inside one
-atomic Redis operation. `Flusher` copies the dirty matches to PostgreSQL about
-once a second per match.
+The whole state transition for an event happens inside one Lua script, so the
+``seq`` comparison and the write cannot race (contract: "Apply an event in one
+atomic step (Lua script or MULTI)").
+
+Rules implemented here:
+
+1. ``score`` + ``minute`` are replaced only when ``seq`` is higher than the last
+   applied one; ``status`` does the same with its own ``status_seq``.
+2. A repeated ``event_id`` is ignored, so card counters never double-count.
+3. Cards are counted from timeline events, so a card that arrives late is still
+   counted even though its ``seq`` no longer wins.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
-from dataclasses import dataclass, field
-from typing import Any, Optional
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Optional
 
-import orjson
+from .errors import ApiError
+from .validation import TIMELINE_EVENT_TYPES, now_iso
 
-from .store import (
-    DIRTY_KEY,
-    events_key,
-    flushed_key,
-    seen_key,
-    state_key,
-    utcnow,
-)
-from .validation import ApiError
+log = logging.getLogger("app.processor")
 
-log = logging.getLogger(__name__)
+SEQ_PLACEHOLDER = "@@SEQ@@"
+EID_PLACEHOLDER = "@@EID@@"
 
-# KEYS[1] match state hash
-# KEYS[2] match event list
-# KEYS[3] seen event ids (event_id -> seq)
-# KEYS[4] dirty match set (for the PostgreSQL flush)
-# ARGV[1] event JSON, ARGV[2] requested seq (0 = assign), ARGV[3] event list cap,
-# ARGV[4] ttl seconds, ARGV[5] now (ISO-8601), ARGV[6] match_id
-#
-# Returns, for every path, a flat array whose first element is the outcome:
-#   -1                      match key missing (restore from PostgreSQL, then retry)
-#   -2, requested, last_seq explicit seq is not newer than the last applied one
-#    0, dup_seq, last_seq, status_seq                 duplicate event_id
-#    1, seq, status_seq, home, away, home_y, away_y,
-#       home_r, away_r, status, period, event_count   applied
-APPLY_LUA = r"""
-local state = KEYS[1]
-if redis.call('EXISTS', state) == 0 then
-  return {-1}
+# KEYS[1] match hash, KEYS[2] events zset, KEYS[3] seen set, KEYS[4] matches:live
+# ARGV[1] match_id, [2] type, [3] seq ('' = arrival order), [4] score, [5] minute,
+#      [6] team, [7] event_id ('' = derive), [8] timeline payload, [9] reason,
+#      [10] now, [11] finished ttl
+APPLY_LUA = """
+local hash = KEYS[1]
+local evkey = KEYS[2]
+local seenkey = KEYS[3]
+local livekey = KEYS[4]
+
+local mid = ARGV[1]
+local etype = ARGV[2]
+local score = ARGV[4]
+local minute = ARGV[5]
+local team = ARGV[6]
+local event_id = ARGV[7]
+local payload = ARGV[8]
+local reason = ARGV[9]
+local now = ARGV[10]
+local ttl = tonumber(ARGV[11]) or 0
+
+if redis.call('EXISTS', hash) == 0 then
+  return {-1, 0, 0, 0, 0, '', 0}
 end
 
-local event = cjson.decode(ARGV[1])
-local event_id = event['event_id']
-local last_seq = tonumber(redis.call('HGET', state, 'last_seq')) or 0
-local status_seq = tonumber(redis.call('HGET', state, 'status_seq')) or 0
-local requested = tonumber(ARGV[2]) or 0
-
--- 1. de-duplication: an event_id is applied at most once per match
-if redis.call('HSETNX', KEYS[3], event_id, 0) == 0 then
-  local duplicate_seq = tonumber(redis.call('HGET', KEYS[3], event_id)) or 0
-  return {0, duplicate_seq, last_seq, status_seq}
+local last_seq = tonumber(redis.call('HGET', hash, 'last_seq') or '0') or 0
+local status_seq = tonumber(redis.call('HGET', hash, 'status_seq') or '0') or 0
+local seq = tonumber(ARGV[3])
+if seq == nil then
+  -- seq omitted: the server uses arrival order
+  seq = math.max(last_seq, status_seq) + 1
 end
 
--- 2. ordering: an explicit seq that is not newer than the last applied one is rejected
-if requested > 0 and requested <= last_seq then
-  redis.call('HDEL', KEYS[3], event_id)
-  return {-2, requested, last_seq}
+local applied = 0
+local stale = 0
+local duplicate = 0
+local added = 0
+local behind = 0
+
+-- rule 1a: score + minute
+if etype == 'GOAL' or etype == 'SCORE_UPDATE' then
+  if seq > last_seq then
+    redis.call('HSET', hash, 'score', score, 'minute', minute, 'last_seq', seq)
+    last_seq = seq
+    applied = 1
+  else
+    stale = 1
+    behind = 1
+  end
 end
 
--- 3. assign the next seq in arrival order when the client omitted it
-local seq = requested
-if seq <= 0 then
-  seq = last_seq + 1
-end
-
-local event_type = event['type']
-local team = event['team']
-local reason = event['reason']
-
--- 4. counters
-if event_type == 'GOAL' or event_type == 'PENALTY_GOAL' then
-  if team == 'home' then
-    redis.call('HINCRBY', state, 'home_score', 1)
-  elseif team == 'away' then
-    redis.call('HINCRBY', state, 'away_score', 1)
-  end
-elseif event_type == 'OWN_GOAL' then
-  if team == 'home' then
-    redis.call('HINCRBY', state, 'away_score', 1)
-  elseif team == 'away' then
-    redis.call('HINCRBY', state, 'home_score', 1)
-  end
-elseif event_type == 'YELLOW_CARD' then
-  if team == 'home' then
-    redis.call('HINCRBY', state, 'home_yellow', 1)
-  elseif team == 'away' then
-    redis.call('HINCRBY', state, 'away_yellow', 1)
-  end
-elseif event_type == 'RED_CARD' then
-  if team == 'home' then
-    redis.call('HINCRBY', state, 'home_red', 1)
-  elseif team == 'away' then
-    redis.call('HINCRBY', state, 'away_red', 1)
-  end
-  -- a second yellow is both a yellow and a red
-  if reason == 'SECOND_YELLOW' then
-    if team == 'home' then
-      redis.call('HINCRBY', state, 'home_yellow', 1)
-    elseif team == 'away' then
-      redis.call('HINCRBY', state, 'away_yellow', 1)
+-- rule 1b: status, with its own last seq
+if etype == 'KICKOFF' or etype == 'HALF_TIME' or etype == 'SECOND_HALF' or etype == 'FULL_TIME' then
+  if seq > status_seq then
+    local new_status = 'LIVE'
+    if etype == 'HALF_TIME' then
+      new_status = 'HALF_TIME'
+    elseif etype == 'FULL_TIME' then
+      new_status = 'FINISHED'
     end
+    redis.call('HSET', hash, 'status', new_status, 'status_seq', seq)
+    status_seq = seq
+    applied = 1
+    if new_status == 'LIVE' or new_status == 'HALF_TIME' then
+      redis.call('SADD', livekey, mid)
+    else
+      redis.call('SREM', livekey, mid)
+    end
+  else
+    stale = 1
+    behind = 1
   end
 end
 
--- 5. status transition, counted by status_seq
-local new_status = nil
-if event_type == 'KICKOFF' then
-  new_status = 'LIVE'
-elseif event_type == 'HALF_TIME' then
-  new_status = 'HALF_TIME'
-elseif event_type == 'FULL_TIME' then
-  new_status = 'FULL_TIME'
-elseif event_type == 'ABANDONED' then
-  new_status = 'ABANDONED'
-end
-
-local current_status = redis.call('HGET', state, 'status')
-if new_status ~= nil and new_status ~= current_status then
-  redis.call('HSET', state, 'status', new_status)
-  status_seq = status_seq + 1
-  redis.call('HSET', state, 'status_seq', status_seq)
-  if new_status == 'LIVE' then
-    redis.call('HSET', state, 'period', 1)
-  elseif new_status == 'HALF_TIME' then
-    redis.call('HSET', state, 'period', 2)
-  elseif new_status == 'FULL_TIME' then
-    redis.call('HSET', state, 'period', 3)
+-- a card carries no seq-ordered field, so it counts as late when it arrives
+-- behind the match position; it is still counted (rule 3)
+if etype ~= 'GOAL' and etype ~= 'SCORE_UPDATE' and etype ~= 'KICKOFF'
+   and etype ~= 'HALF_TIME' and etype ~= 'SECOND_HALF' and etype ~= 'FULL_TIME' then
+  if seq <= last_seq then
+    behind = 1
   end
 end
 
--- 6. write the event, the sequence bookkeeping and the TTLs
-event['seq'] = seq
-event['applied_at'] = ARGV[5]
-redis.call('RPUSH', KEYS[2], cjson.encode(event))
-redis.call('LTRIM', KEYS[2], -tonumber(ARGV[3]), -1)
-redis.call('HSET', KEYS[3], event_id, seq)
-redis.call('HSET', state, 'last_seq', seq)
-redis.call('HSET', state, 'event_count', (tonumber(redis.call('HGET', state, 'event_count')) or 0) + 1)
-redis.call('HSET', state, 'updated_at', ARGV[5])
-redis.call('EXPIRE', state, tonumber(ARGV[4]))
-redis.call('EXPIRE', KEYS[2], tonumber(ARGV[4]))
-redis.call('EXPIRE', KEYS[3], tonumber(ARGV[4]))
-redis.call('SADD', KEYS[4], ARGV[6])
+-- rules 2 and 3: timeline + cards, everything except SCORE_UPDATE
+if etype ~= 'SCORE_UPDATE' then
+  if event_id == '' then
+    event_id = 'srv-' .. mid .. '-' .. tostring(seq)
+  end
+  added = redis.call('SADD', seenkey, event_id)
+  if added == 1 then
+    -- seq stays a JSON number, event_id a JSON string
+    payload = string.gsub(payload, '"seq":"@@SEQ@@"', function() return '"seq":' .. string.format('%d', seq) end)
+    payload = string.gsub(payload, '@@EID@@', function() return event_id end)
+    redis.call('ZADD', evkey, seq, payload)
+    if etype == 'YELLOW_CARD' then
+      if team == 'home' then
+        redis.call('HINCRBY', hash, 'yh', 1)
+      else
+        redis.call('HINCRBY', hash, 'ya', 1)
+      end
+    elseif etype == 'RED_CARD' then
+      if team == 'home' then
+        redis.call('HINCRBY', hash, 'rh', 1)
+      else
+        redis.call('HINCRBY', hash, 'ra', 1)
+      end
+      if reason == 'SECOND_YELLOW' then
+        -- a second yellow is one more yellow and one red
+        if team == 'home' then
+          redis.call('HINCRBY', hash, 'yh', 1)
+        else
+          redis.call('HINCRBY', hash, 'ya', 1)
+        end
+      end
+    end
+  else
+    duplicate = 1
+  end
+end
 
-return {
-  1,
-  seq,
-  status_seq,
-  tonumber(redis.call('HGET', state, 'home_score')) or 0,
-  tonumber(redis.call('HGET', state, 'away_score')) or 0,
-  tonumber(redis.call('HGET', state, 'home_yellow')) or 0,
-  tonumber(redis.call('HGET', state, 'away_yellow')) or 0,
-  tonumber(redis.call('HGET', state, 'home_red')) or 0,
-  tonumber(redis.call('HGET', state, 'away_red')) or 0,
-  redis.call('HGET', state, 'status'),
-  tonumber(redis.call('HGET', state, 'period')) or 0,
-  tonumber(redis.call('HGET', state, 'event_count')) or 0
-}
+if applied == 1 or added == 1 then
+  redis.call('HSET', hash, 'updated_at', now)
+end
+
+local status = redis.call('HGET', hash, 'status')
+if status == 'FINISHED' and ttl > 0 then
+  redis.call('EXPIRE', hash, ttl)
+  redis.call('EXPIRE', evkey, ttl)
+  redis.call('EXPIRE', seenkey, ttl)
+end
+
+return {1, applied, stale, duplicate, seq, event_id, behind}
 """
 
 
 @dataclass
 class ApplyResult:
-    """Outcome of one applied (or ignored) event."""
-
-    applied: bool
-    duplicate: bool
+    found: bool
+    applied: int
+    stale: int
+    duplicate: int
     seq: int
-    status_seq: int = 0
-    status: Optional[str] = None
-    period: int = 0
-    event_count: int = 0
-    counters: dict[str, int] = field(default_factory=dict)
+    event_id: str
 
-
-def _int(value: Any) -> int:
-    if value is None:
-        return 0
-    if isinstance(value, (bytes, bytearray)):
-        value = value.decode()
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return 0
-
-
-def _text(value: Any) -> Optional[str]:
-    if value is None:
-        return None
-    if isinstance(value, (bytes, bytearray)):
-        return value.decode()
-    return str(value)
+    @property
+    def timeline_added(self) -> bool:
+        return bool(self.event_id) and not self.duplicate
 
 
 class Processor:
-    """Applies events to Redis and owns the flush cadence."""
+    """Applies one event to Redis and queues the PostgreSQL write."""
 
-    def __init__(self, redis, settings, store) -> None:
+    def __init__(self, redis, settings, db=None) -> None:
         self.redis = redis
         self.settings = settings
-        self.store = store
+        self.db = db
+        self._script = redis.register_script(APPLY_LUA)
+        self.dirty: dict[int, None] = {}
+        self.pending_events: list[dict] = []
 
     async def apply(self, event: dict) -> ApplyResult:
-        match_id = event["match_id"]
-        body = {key: value for key, value in event.items() if key != "match_id" and value is not None}
-        payload = orjson.dumps(body).decode()
-        keys = [state_key(match_id), events_key(match_id), seen_key(match_id), DIRTY_KEY]
+        from .store import MATCHES_LIVE, events_key, match_key, seen_key
 
-        raw = await self.redis.eval(
-            APPLY_LUA,
-            len(keys),
-            *keys,
-            payload,
-            _int(event.get("seq")),
-            self.settings.events_cap,
-            self.settings.match_ttl_seconds,
-            utcnow(),
+        match_id = int(event["match_id"])
+        is_timeline = event["type"] in TIMELINE_EVENT_TYPES
+        payload = ""
+        if is_timeline:
+            body = {
+                "event_id": event.get("event_id") or EID_PLACEHOLDER,
+                "seq": event.get("seq") if event.get("seq") is not None else SEQ_PLACEHOLDER,
+                "type": event["type"],
+                "minute": event["minute"],
+                "score": event["score"],
+                "ts": event["ts"],
+            }
+            if event.get("team"):
+                body["team"] = event["team"]
+            if event.get("player"):
+                body["player"] = event["player"]
+            if event.get("reason"):
+                body["reason"] = event["reason"]
+            payload = json.dumps(body, separators=(",", ":"))
+
+        keys = [match_key(match_id), events_key(match_id), seen_key(match_id), MATCHES_LIVE]
+        args = [
             match_id,
+            event["type"],
+            event["seq"] if event.get("seq") is not None else "",
+            event["score"],
+            event["minute"],
+            event.get("team") or "",
+            event.get("event_id") or "",
+            payload,
+            event.get("reason") or "",
+            now_iso(),
+            self.settings.finished_ttl,
+        ]
+        try:
+            raw = await self._script(keys=keys, args=args)
+        except Exception as exc:  # Redis down / script error
+            raise ApiError("UNAVAILABLE", f"redis: {exc.__class__.__name__}")
+
+        found, applied, stale, duplicate, seq, event_id, behind = (
+            int(raw[0]),
+            int(raw[1]),
+            int(raw[2]),
+            int(raw[3]),
+            int(raw[4]),
+            raw[5].decode() if isinstance(raw[5], bytes) else str(raw[5]),
+            int(raw[6]),
         )
-        if not raw:
-            raise ApiError("INTERNAL_ERROR", message="empty reply from the apply script")
 
-        code = _int(raw[0])
+        if found < 0:
+            # the match was deleted (or its keys expired) after the API checked
+            return ApplyResult(False, 0, 0, 0, seq, event_id)
 
-        if code == -1:
-            raise ApiError("MATCH_NOT_FOUND", details={"match_id": match_id})
+        # Every received event lands in exactly one bucket, so that
+        # applied + duplicate + stale == received.
+        if duplicate:
+            await self._bump_counters(0, 0, 1)
+        elif applied:
+            await self._bump_counters(1, 0, 0)
+        elif behind or stale:
+            await self._bump_counters(0, 1, 0)
+        else:
+            await self._bump_counters(1, 0, 0)
 
-        if code == -2:
-            raise ApiError(
-                "STALE_EVENT",
-                details={"seq": _int(raw[1]), "last_seq": _int(raw[2]), "match_id": match_id},
+        if is_timeline and not duplicate:
+            self.pending_events.append(
+                {
+                    "event_id": event_id,
+                    "match_id": match_id,
+                    "seq": seq,
+                    "type": event["type"],
+                    "minute": event["minute"],
+                    "team": event.get("team"),
+                    "player": event.get("player"),
+                    "reason": event.get("reason"),
+                    "score": event["score"],
+                    "ts": event["ts"],
+                }
             )
+        if applied or (is_timeline and not duplicate):
+            self.dirty[match_id] = None
 
-        if code == 0:
-            return ApplyResult(
-                applied=False,
-                duplicate=True,
-                seq=_int(raw[1]),
-                status_seq=_int(raw[3]) if len(raw) > 3 else 0,
-            )
+        return ApplyResult(True, applied, stale, duplicate, seq, event_id)
 
-        return ApplyResult(
-            applied=True,
-            duplicate=False,
-            seq=_int(raw[1]),
-            status_seq=_int(raw[2]),
-            counters={
-                "home_score": _int(raw[3]),
-                "away_score": _int(raw[4]),
-                "home_yellow": _int(raw[5]),
-                "away_yellow": _int(raw[6]),
-                "home_red": _int(raw[7]),
-                "away_red": _int(raw[8]),
-            },
-            status=_text(raw[9]),
-            period=_int(raw[10]),
-            event_count=_int(raw[11]),
-        )
+    async def _bump_counters(self, applied: int, stale: int, duplicate: int) -> None:
+        try:
+            pipe = self.redis.pipeline()
+            pipe.incrby("stats:applied", applied)
+            pipe.incrby("stats:stale", stale)
+            pipe.incrby("stats:duplicate", duplicate)
+            await pipe.execute()
+        except Exception:  # counters are best effort
+            log.warning("could not bump counters", exc_info=True)
 
 
 class Flusher:
-    """Copies dirty matches and their new events to PostgreSQL."""
+    """Writes the coalesced match state and new timeline rows to PostgreSQL."""
 
-    def __init__(self, settings, redis, store) -> None:
+    def __init__(self, processor: Processor, db, settings) -> None:
+        self.processor = processor
+        self.db = db
         self.settings = settings
-        self.redis = redis
-        self.store = store
+        self._task: Optional[asyncio.Task] = None
+        self._stop = asyncio.Event()
 
-    async def flush_once(self) -> int:
-        if self.store.pg is None:
-            return 0
-        members = await self.redis.smembers(DIRTY_KEY)
-        match_ids = sorted(_text(member) for member in members)
-        flushed = 0
-        for match_id in match_ids:
-            # take ownership of the dirty flag first, so a concurrent update is not lost
-            if not await self.redis.srem(DIRTY_KEY, match_id):
-                continue
-            try:
-                state = await self.store.get_match(match_id)
-                if state is None:
-                    continue
-                await self.store.persist_state(state)
+    async def start(self) -> None:
+        if self.db is None:
+            return
+        self._task = asyncio.create_task(self._run(), name="postgres-flusher")
 
-                last_flushed = _int(await self.redis.get(flushed_key(match_id)))
-                events = await self.store.get_events(
-                    match_id, since_seq=last_flushed, limit=self.settings.flush_batch
-                )
-                if events:
-                    await self.store.persist_events(match_id, events)
-                    await self.redis.set(
-                        flushed_key(match_id),
-                        max(_int(event.get("seq")) for event in events),
-                        ex=self.settings.match_ttl_seconds,
-                    )
-                flushed += 1
-            except Exception:  # pragma: no cover - keep the loop alive
-                log.exception("flush failed for %s", match_id)
-                await self.redis.sadd(DIRTY_KEY, match_id)
-        return flushed
+    async def stop(self) -> None:
+        self._stop.set()
+        if self._task is not None:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+            self._task = None
+        await self.flush_once()
 
-    async def run(self) -> None:
-        log.info("flush loop started (every %ss)", self.settings.flush_interval_seconds)
-        while True:
-            await asyncio.sleep(self.settings.flush_interval_seconds)
+    async def _run(self) -> None:
+        while not self._stop.is_set():
+            await asyncio.sleep(self.settings.flush_interval)
             try:
                 await self.flush_once()
             except asyncio.CancelledError:
                 raise
-            except Exception:  # pragma: no cover
-                log.exception("flush loop error")
+            except Exception:
+                log.warning("flush failed", exc_info=True)
+
+    async def flush_once(self) -> None:
+        if self.db is None:
+            return
+        dirty = list(self.processor.dirty)
+        self.processor.dirty.clear()
+        pending = self.processor.pending_events
+        self.processor.pending_events = []
+
+        if pending:
+            await self.db.insert_events(pending)
+        if dirty:
+            from .store import match_key
+
+            pipe = self.processor.redis.pipeline()
+            for match_id in dirty:
+                pipe.hgetall(match_key(match_id))
+            for state in await pipe.execute():
+                if state:
+                    await self.db.upsert_state({k: v for k, v in state.items()})
+
+
+def to_db_timestamp(value: str) -> datetime:
+    """'2025-02-01T20:00:00Z' or '2025-02-01T20:00:00' -> naive UTC datetime."""
+    raw = value[:-1] if value.endswith("Z") else value
+    return datetime.strptime(raw, "%Y-%m-%dT%H:%M:%S")

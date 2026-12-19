@@ -1,38 +1,34 @@
-"""Shared runtime wiring: Redis client and PostgreSQL pool builders.
-
-Both the API process (app/main.py) and the consumer process (app/consumer.py)
-build the same two connections, so the logic lives here once.
-"""
+"""Builds the clients the app needs for the configured mode."""
 
 from __future__ import annotations
 
 import logging
+from typing import Optional
 
-from .store import ensure_schema
+from .db import Database
 
-log = logging.getLogger(__name__)
+log = logging.getLogger("app.runtime")
 
 
 async def build_redis(settings):
     if settings.mode == "memory":
-        import fakeredis
+        from fakeredis import aioredis as fake_aioredis
 
-        return fakeredis.FakeAsyncRedis(decode_responses=True)
+        log.info("redis: fakeredis (memory mode)")
+        return fake_aioredis.FakeRedis(decode_responses=True)
+
     import redis.asyncio as aioredis
 
+    log.info("redis: %s", settings.redis_url)
     return aioredis.from_url(settings.redis_url, decode_responses=True)
 
 
-async def build_pg(settings):
+async def build_db(settings) -> Optional[Database]:
     if not settings.postgres_enabled:
         return None
-    import asyncpg
-
+    log.info("postgres: %s", settings.database_url)
     try:
-        pool = await asyncpg.create_pool(settings.database_url, min_size=1, max_size=5, timeout=5)
-        await ensure_schema(pool)
-        log.info("postgres ready")
-        return pool
-    except Exception:
-        log.exception("postgres unavailable; running without persistence")
+        return await Database.connect(settings.database_url)
+    except Exception as exc:  # /health reports 503 until PostgreSQL is back
+        log.warning("postgres unavailable at startup: %s", exc)
         return None

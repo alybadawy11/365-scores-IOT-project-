@@ -1,8 +1,4 @@
-"""FastAPI application: the 9 routes under /api/v1, validation, error format.
-
-Route paths, methods, success status codes and payload shapes all come from
-app/contract.py. This module only wires handlers to them.
-"""
+"""The nine HTTP routes of the contract, all under /api/v1."""
 
 from __future__ import annotations
 
@@ -11,26 +7,25 @@ import json
 import logging
 import os
 import time
-import uuid
 from contextlib import asynccontextmanager
 from typing import Any, Optional
 
-from fastapi import FastAPI, Query, Request
-from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import contract
 from .bus import make_bus
 from .config import load_settings
+from .errors import ApiError, error_body
 from .processor import Flusher, Processor
-from .runtime import build_pg, build_redis
-from .store import Store
-from .validation import ApiError, error_body, validate_event, validate_match_create
+from .runtime import build_db, build_redis
+from .store import MATCHES_IDS, RedisStore, match_view, score_view
+from .validation import now_iso, validate_event, validate_match_create
 
 log = logging.getLogger("app.main")
 
-HTTP_STATUS_CODES = {404: "NOT_FOUND", 405: "METHOD_NOT_ALLOWED", 503: "SERVICE_UNAVAILABLE"}
+API = "/api/v1"
+HTTP_CODES = {404: "NOT_FOUND", 405: "METHOD_NOT_ALLOWED"}
 
 
 def _configure_logging() -> None:
@@ -49,299 +44,357 @@ async def lifespan(app: FastAPI):
     app.state.started_at = time.time()
 
     redis_client = await build_redis(settings)
-    pg = await build_pg(settings)
-
-    store = Store(redis_client, settings, pg)
-    processor = Processor(redis_client, settings, store)
+    db = await build_db(settings)
+    store = RedisStore(redis_client, settings, db)
+    processor = Processor(redis_client, settings, db)
     bus = make_bus(settings, processor)
 
     app.state.redis = redis_client
-    app.state.pg = pg
+    app.state.db = db
     app.state.store = store
     app.state.processor = processor
     app.state.bus = bus
 
-    await bus.start()
+    try:
+        await bus.start()
+    except Exception as exc:  # Kafka may come up after the API
+        log.warning("bus not ready at startup: %s", exc)
 
-    flusher_task = None
-    # In full mode the consumer process owns the flush; elsewhere the API does.
-    if settings.mode != "full" and pg is not None:
-        flusher_task = asyncio.create_task(
-            Flusher(settings, redis_client, store).run(), name="postgres-flusher"
-        )
-    app.state.flusher_task = flusher_task
+    flusher = None
+    # In full mode the consumer process owns the PostgreSQL flush.
+    if settings.mode != "full" and db is not None:
+        flusher = Flusher(processor, db, settings)
+        await flusher.start()
+    app.state.flusher = flusher
 
     log.info("live score api ready: %s", json.dumps(settings.describe()))
     try:
         yield
     finally:
-        if flusher_task is not None:
-            flusher_task.cancel()
-            await asyncio.gather(flusher_task, return_exceptions=True)
+        if flusher is not None:
+            await flusher.stop()
         await bus.stop()
         try:
             await redis_client.aclose()
-        except Exception:  # pragma: no cover
+        except Exception:
             pass
-        if pg is not None:
-            await pg.close()
+        if db is not None:
+            await db.close()
 
 
-app = FastAPI(
-    title="Live Score API",
-    version="1.0.0",
-    description="Real-time football score service (IoT course project).",
-    lifespan=lifespan,
-)
+app = FastAPI(title="Live Score API", version="1.0.0", lifespan=lifespan)
 
 
 # ---------------------------------------------------------------------------
-# Error format: {"error": {"code", "message", "details"}}
+# Error format: {"status": "error", "code": ..., "message": ...}
 # ---------------------------------------------------------------------------
 
 
 @app.exception_handler(ApiError)
 async def api_error_handler(request: Request, exc: ApiError) -> JSONResponse:
-    return JSONResponse(
-        status_code=exc.status, content=error_body(exc.code, exc.message, exc.details)
-    )
-
-
-@app.exception_handler(RequestValidationError)
-async def request_validation_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
-    details = [
-        {
-            "loc": [str(part) for part in error.get("loc", [])],
-            "msg": error.get("msg", ""),
-            "type": error.get("type", ""),
-        }
-        for error in exc.errors()
-    ]
-    return JSONResponse(
-        status_code=422, content=error_body("VALIDATION_ERROR", details={"errors": details})
-    )
+    return JSONResponse(status_code=exc.status, content=exc.body())
 
 
 @app.exception_handler(StarletteHTTPException)
-async def http_exception_handler(request: Request, exc: StarletteHTTPException) -> JSONResponse:
-    code = HTTP_STATUS_CODES.get(exc.status_code)
-    if code is not None:
-        return JSONResponse(status_code=exc.status_code, content=error_body(code, str(exc.detail)))
+async def http_error_handler(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+    code = HTTP_CODES.get(exc.status_code, f"HTTP_{exc.status_code}")
     return JSONResponse(
-        status_code=exc.status_code,
-        content={"error": {"code": f"HTTP_{exc.status_code}", "message": str(exc.detail)}},
+        status_code=exc.status_code, content=error_body(code, str(exc.detail))
     )
 
 
+UNAVAILABLE_MODULES = ("redis", "asyncpg", "aiokafka", "kafka")
+
+
+def _is_unavailable(exc: Exception) -> bool:
+    module = (type(exc).__module__ or "").split(".")[0]
+    return isinstance(exc, (ConnectionError, OSError, asyncio.TimeoutError)) or module in UNAVAILABLE_MODULES
+
+
 @app.exception_handler(Exception)
-async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+async def unhandled_handler(request: Request, exc: Exception) -> JSONResponse:
+    if _is_unavailable(exc):
+        log.warning(
+            "dependency unavailable on %s %s: %s",
+            request.method,
+            request.url.path,
+            type(exc).__name__,
+        )
+        return JSONResponse(status_code=503, content=error_body("UNAVAILABLE", "dependency unavailable"))
     log.exception("unhandled error on %s %s", request.method, request.url.path)
     return JSONResponse(status_code=500, content=error_body("INTERNAL_ERROR"))
 
 
+@app.middleware("http")
+async def count_requests(request: Request, call_next):
+    if request.url.path.startswith(API):
+        try:
+            await request.app.state.redis.incr("stats:requests")
+        except Exception:
+            pass
+    return await call_next(request)
+
+
 # ---------------------------------------------------------------------------
-# Handlers
+# Helpers
 # ---------------------------------------------------------------------------
 
 
-async def health(request: Request) -> dict[str, Any]:
+async def _json_body(request: Request) -> Any:
+    raw = await request.body()
+    if not raw:
+        raise ApiError("INVALID_JSON", "empty body")
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise ApiError("INVALID_JSON", "body is not valid json")
+
+
+def _match_id(raw: str) -> int:
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        raise ApiError("MATCH_NOT_FOUND")
+
+
+def _query_int(request: Request, name: str, default: int, low: int, high: Optional[int] = None) -> int:
+    raw = request.query_params.get(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ApiError("VALIDATION_ERROR", f"{name} must be an integer")
+    if value < low or (high is not None and value > high):
+        bound = f"{low}-{high}" if high is not None else f">= {low}"
+        raise ApiError("VALIDATION_ERROR", f"{name} must be {bound}")
+    return value
+
+
+async def _known_matches(store: RedisStore, ids: set[int]) -> set[int]:
+    if not ids:
+        return set()
+    ordered = sorted(ids)
+    flags = await store.redis.smismember(MATCHES_IDS, ordered)
+    known = {mid for mid, flag in zip(ordered, flags) if flag}
+    for mid in ordered:
+        if mid not in known and await store.exists(mid):
+            known.add(mid)
+    return known
+
+
+async def _count(redis, *names: str, by: int = 1) -> None:
+    try:
+        pipe = redis.pipeline()
+        for name in names:
+            pipe.incrby(f"stats:{name}", by)
+        await pipe.execute()
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# 1. Create match
+# ---------------------------------------------------------------------------
+
+
+@app.post(API + "/matches", status_code=201)
+async def create_match(request: Request) -> dict[str, Any]:
+    body = await _json_body(request)
+    data = validate_match_create(body)
+    await request.app.state.store.create_match(data)
+    return {"status": "created", "match_id": data["match_id"]}
+
+
+# ---------------------------------------------------------------------------
+# 2. List matches
+# ---------------------------------------------------------------------------
+
+
+@app.get(API + "/matches")
+async def list_matches(request: Request) -> dict[str, Any]:
+    status = (request.query_params.get("status") or "all").strip().lower()
+    if status not in ("all", "live", "scheduled", "finished"):
+        raise ApiError(
+            "VALIDATION_ERROR", "status must be one of all, live, scheduled, finished"
+        )
+    limit = _query_int(request, "limit", 50, 1, 500)
+    offset = _query_int(request, "offset", 0, 0)
+    total, matches = await request.app.state.store.list_matches(status, limit, offset)
+    return {"total": total, "limit": limit, "offset": offset, "matches": matches}
+
+
+# ---------------------------------------------------------------------------
+# 3. Get match
+# ---------------------------------------------------------------------------
+
+
+@app.get(API + "/matches/{match_id}")
+async def get_match(request: Request, match_id: str) -> dict[str, Any]:
+    mid = _match_id(match_id)
+    state = await request.app.state.store.get_state(mid)
+    if state is None:
+        raise ApiError("MATCH_NOT_FOUND")
+    return match_view(state)
+
+
+# ---------------------------------------------------------------------------
+# 4. Get live score (hot path, Redis)
+# ---------------------------------------------------------------------------
+
+
+@app.get(API + "/matches/{match_id}/score")
+async def get_score(request: Request, match_id: str) -> dict[str, Any]:
+    mid = _match_id(match_id)
+    state = await request.app.state.store.get_state(mid)
+    if state is None:
+        raise ApiError("MATCH_NOT_FOUND")
+    return score_view(state)
+
+
+# ---------------------------------------------------------------------------
+# 5. Match timeline
+# ---------------------------------------------------------------------------
+
+
+@app.get(API + "/matches/{match_id}/events")
+async def get_events(request: Request, match_id: str) -> dict[str, Any]:
+    settings = request.app.state.settings
+    mid = _match_id(match_id)
+    after_seq = _query_int(request, "after_seq", 0, 0)
+    limit = _query_int(request, "limit", 100, 1, settings.timeline_limit_max)
+    if await request.app.state.store.get_state(mid) is None:
+        raise ApiError("MATCH_NOT_FOUND")
+    events = await request.app.state.store.timeline(mid, after_seq, limit)
+    return {"match_id": mid, "events": events}
+
+
+# ---------------------------------------------------------------------------
+# 6. Ingest one event
+# ---------------------------------------------------------------------------
+
+
+@app.post(API + "/events", status_code=202)
+async def post_event(request: Request) -> dict[str, Any]:
+    state = request.app.state
+    body = await _json_body(request)
+    if not isinstance(body, dict):
+        raise ApiError("INVALID_BODY", "body must be a json object")
+    try:
+        event = validate_event(body)
+        known = await state.store.exists(event["match_id"])
+    except ApiError:
+        await _count(state.redis, "rejected")
+        raise
+    if not known:
+        await _count(state.redis, "rejected")
+        raise ApiError("MATCH_NOT_FOUND")
+    await state.bus.publish(event)
+    await _count(state.redis, "received")
+    return {"status": "accepted"}
+
+
+# ---------------------------------------------------------------------------
+# 7. Ingest many events
+# ---------------------------------------------------------------------------
+
+
+@app.post(API + "/events/batch", status_code=202)
+async def post_events_batch(request: Request) -> dict[str, Any]:
     state = request.app.state
     settings = state.settings
-    services: dict[str, Any] = {"redis": "ok", "postgres": "disabled", "kafka": "disabled"}
+    body = await _json_body(request)
+    if not isinstance(body, dict):
+        raise ApiError("INVALID_BODY", "body must be a json object")
+    events_raw = body.get("events")
+    if events_raw is None:
+        raise ApiError("INVALID_BODY", "events is required")
+    if not isinstance(events_raw, list):
+        raise ApiError("INVALID_BODY", "events must be a list")
+    if len(events_raw) > settings.batch_max:
+        raise ApiError("BATCH_TOO_LARGE")
 
+    errors: list[dict[str, Any]] = []
+    candidates: list[tuple[int, dict]] = []
+    for index, raw in enumerate(events_raw):
+        try:
+            candidates.append((index, validate_event(raw)))
+        except ApiError as exc:
+            errors.append({"index": index, "code": exc.code})
+
+    known = await _known_matches(state.store, {event["match_id"] for _, event in candidates})
+    publish: list[dict] = []
+    for index, event in candidates:
+        if event["match_id"] not in known:
+            errors.append({"index": index, "code": "MATCH_NOT_FOUND"})
+        else:
+            publish.append(event)
+
+    await state.bus.publish_batch(publish)
+    errors.sort(key=lambda item: item["index"])
+    await _count(state.redis, "received", by=len(publish))
+    await _count(state.redis, "rejected", by=len(errors))
+    return {
+        "status": "accepted",
+        "accepted": len(publish),
+        "rejected": len(errors),
+        "errors": errors[:10],
+    }
+
+
+# ---------------------------------------------------------------------------
+# 8. Health
+# ---------------------------------------------------------------------------
+
+
+@app.get(API + "/health")
+async def health(request: Request) -> dict[str, Any]:
+    state = request.app.state
+    healthy = True
     try:
         await state.redis.ping()
+    except Exception:
+        healthy = False
+    if state.settings.postgres_enabled and (state.db is None or not await state.db.ping()):
+        healthy = False
+    try:
+        if not await state.bus.probe():
+            healthy = False
+    except Exception:
+        healthy = False
+    if not healthy:
+        raise ApiError("UNAVAILABLE", "dependency unavailable")
+    return {"status": "ok", "time": now_iso()}
+
+
+# ---------------------------------------------------------------------------
+# 9. Stats
+# ---------------------------------------------------------------------------
+
+
+@app.get(API + "/stats")
+async def stats(request: Request) -> dict[str, Any]:
+    state = request.app.state
+    names = ("received", "applied", "duplicate", "stale", "rejected", "requests")
+    try:
+        pipe = state.redis.pipeline()
+        for name in names:
+            pipe.get(f"stats:{name}")
+        values = await pipe.execute()
+        matches = await state.redis.scard(MATCHES_IDS)
     except Exception as exc:
-        services["redis"] = f"unavailable ({exc.__class__.__name__})"
+        raise ApiError("UNAVAILABLE", f"redis: {exc.__class__.__name__}")
 
-    if state.pg is not None:
-        try:
-            await state.pg.fetchval("SELECT 1")
-            services["postgres"] = "ok"
-        except Exception:
-            services["postgres"] = "unavailable"
-    elif settings.postgres_enabled:
-        services["postgres"] = "unavailable"
-
-    if settings.kafka_enabled:
-        services["kafka"] = "ok" if getattr(state.bus, "connected", False) else "unavailable"
-
+    counts = {name: int(value or 0) for name, value in zip(names, values)}
+    uptime = max(time.time() - state.started_at, 0.001)
     return {
-        "status": "ok" if services["redis"] == "ok" else "degraded",
-        "mode": settings.mode,
-        "version": contract.CONTRACT_VERSION,
-        "uptime_seconds": round(time.time() - state.started_at, 1),
-        "services": services,
-        "routes": len(contract.ROUTES),
+        "events_received": counts["received"],
+        "events_applied": counts["applied"],
+        "events_duplicate": counts["duplicate"],
+        "events_stale": counts["stale"],
+        "events_rejected": counts["rejected"],
+        "events_per_sec": round(counts["received"] / uptime, 1),
+        "requests": counts["requests"],
+        "matches": int(matches),
+        "uptime_sec": round(uptime, 1),
     }
-
-
-async def create_match(request: Request, payload: contract.MatchCreate) -> dict[str, Any]:
-    fields = validate_match_create(payload)
-    match_id = fields.pop("match_id") or f"m-{uuid.uuid4().hex[:12]}"
-    state = await request.app.state.store.create_match(match_id, fields)
-    if state is None:
-        raise ApiError("MATCH_EXISTS", details={"match_id": match_id})
-    return contract.match_payload(state)
-
-
-async def list_matches(
-    request: Request,
-    status: Optional[str] = Query(None, description="Filter by match status"),
-    limit: int = Query(50, ge=1, le=200),
-    offset: int = Query(0, ge=0),
-) -> dict[str, Any]:
-    wanted = status.upper() if status else None
-    if wanted is not None and wanted not in contract.STATUSES:
-        raise ApiError(
-            "VALIDATION_ERROR",
-            message="unknown status filter",
-            details={"status": status, "allowed": list(contract.STATUSES)},
-        )
-    states, total = await request.app.state.store.list_matches(
-        status=wanted, limit=limit, offset=offset
-    )
-    return {
-        "count": len(states),
-        "total": total,
-        "limit": limit,
-        "offset": offset,
-        "items": [contract.match_payload(state) for state in states],
-    }
-
-
-async def get_match(request: Request, match_id: str) -> dict[str, Any]:
-    state = await request.app.state.store.get_match(match_id)
-    if state is None:
-        raise ApiError("MATCH_NOT_FOUND", details={"match_id": match_id})
-    return contract.match_payload(state)
-
-
-async def delete_match(request: Request, match_id: str) -> dict[str, Any]:
-    deleted = await request.app.state.store.delete_match(match_id)
-    if not deleted:
-        raise ApiError("MATCH_NOT_FOUND", details={"match_id": match_id})
-    return {"match_id": match_id, "deleted": True}
-
-
-async def create_event(
-    request: Request, match_id: str, payload: contract.EventIn
-) -> dict[str, Any]:
-    state = request.app.state
-    if await state.store.get_match(match_id) is None:
-        raise ApiError("MATCH_NOT_FOUND", details={"match_id": match_id})
-
-    event = validate_event(payload)
-    event["match_id"] = match_id
-    result = await state.bus.publish(event)
-
-    body: dict[str, Any] = {
-        "match_id": match_id,
-        "event_id": event["event_id"],
-        "accepted": True,
-        "applied": False,
-        "duplicate": False,
-        "seq": None,
-        "status": "QUEUED",
-    }
-    if result is not None:
-        body["applied"] = result.applied
-        body["duplicate"] = result.duplicate
-        body["seq"] = result.seq
-        body["status"] = "APPLIED" if result.applied else "DUPLICATE"
-        fresh = await state.store.get_match(match_id)
-        if fresh is not None:
-            body["state"] = contract.match_payload(fresh)
-    return body
-
-
-async def list_events(
-    request: Request,
-    match_id: str,
-    since_seq: int = Query(0, ge=0),
-    limit: int = Query(100, ge=1, le=1000),
-) -> dict[str, Any]:
-    store = request.app.state.store
-    if await store.get_match(match_id) is None:
-        raise ApiError("MATCH_NOT_FOUND", details={"match_id": match_id})
-    events = await store.get_events(match_id, since_seq=since_seq, limit=limit)
-    return {
-        "match_id": match_id,
-        "count": len(events),
-        "since_seq": since_seq,
-        "items": [contract.event_payload(event) for event in events],
-    }
-
-
-async def get_score(request: Request, match_id: str) -> dict[str, Any]:
-    state = await request.app.state.store.get_match(match_id)
-    if state is None:
-        raise ApiError("MATCH_NOT_FOUND", details={"match_id": match_id})
-    return contract.score_payload(state)
-
-
-async def stream_match(request: Request, match_id: str):
-    state = request.app.state
-    current = await state.store.get_match(match_id)
-    if current is None:
-        raise ApiError("MATCH_NOT_FOUND", details={"match_id": match_id})
-
-    poll = state.settings.stream_poll_seconds
-    heartbeat = state.settings.stream_heartbeat_seconds
-
-    async def event_stream():
-        last_signature: Optional[tuple] = None
-        last_beat = time.monotonic()
-        while True:
-            if await request.is_disconnected():
-                break
-            latest = await state.store.get_match(match_id)
-            if latest is None:
-                yield 'event: gone\ndata: {"error": {"code": "MATCH_NOT_FOUND"}}\n\n'
-                break
-            signature = (latest["status_seq"], latest["last_seq"])
-            if signature != last_signature:
-                last_signature = signature
-                payload = json.dumps(contract.score_payload(latest), separators=(",", ":"))
-                yield f"event: state\ndata: {payload}\n\n"
-                last_beat = time.monotonic()
-            elif time.monotonic() - last_beat >= heartbeat:
-                yield ": keepalive\n\n"
-                last_beat = time.monotonic()
-            await asyncio.sleep(poll)
-
-    return StreamingResponse(
-        event_stream(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
-
-
-HANDLERS = {
-    "health": health,
-    "create_match": create_match,
-    "list_matches": list_matches,
-    "get_match": get_match,
-    "delete_match": delete_match,
-    "create_event": create_event,
-    "list_events": list_events,
-    "get_score": get_score,
-    "stream_match": stream_match,
-}
-
-
-def register_routes(application: FastAPI) -> None:
-    for spec in contract.ROUTES:
-        handler = HANDLERS[spec["name"]]
-        application.add_api_route(
-            contract.API_PREFIX + spec["path"],
-            handler,
-            methods=[spec["method"]],
-            status_code=spec["status_code"],
-            name=spec["name"],
-            summary=spec["summary"],
-            response_model=None,
-        )
-
-
-register_routes(app)
